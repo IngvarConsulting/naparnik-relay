@@ -88,7 +88,7 @@ async function fixture(t, { interruptContinuation = false, toolCount = 2 } = {})
     };
     return { post, trace };
   }
-  return { ...await app(), posted, app, historyReads };
+  return { ...await app(), posted, app, history, historyReads };
 }
 
 test('Один ID сессии не объединяет независимые запросы с полной историей', async t => {
@@ -160,6 +160,23 @@ test('Повтор продолжения без ID после обрыва SSE 
   assert.deepEqual(historyReads, ['/conversations/chat-1', '/conversations/chat-1']);
   assert.match(result, /Восстановлено/);
   assert.match(result, /event: message_stop/);
+});
+
+test('Явный сброс после 409 без ID сессии сохраняет контрольную точку после перезапуска', async t => {
+  const { post, posted, app, history } = await fixture(t, { interruptContinuation: true });
+  const messages = [user('Первый вопрос')];
+  const first = await (await post('messages', { messages })).json();
+  const input = { messages: [...messages, { role: first.role, content: first.content }, user('Продолжение')] };
+  assert.equal((await post('messages', input)).status, 502);
+  history.pop(); // Only the user echo is visible during reconciliation.
+  const blocked = await post('messages', input);
+  assert.equal(blocked.status, 409);
+  const { error } = await blocked.json();
+  assert.match(error.diagnosticId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(await (await post('recoveries/' + error.diagnosticId + '/reset', {})).json(), { reset: 1 });
+  assert.equal(posted.length, 2);
+  assert.equal((await (await app()).post('messages', input)).status, 200);
+  assert.equal(posted.at(-1).body.parent_uuid, 'answer-1');
 });
 
 test('OpenAI без ID сессии отправляет результаты в ветку исходных вызовов', async t => {

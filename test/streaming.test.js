@@ -107,8 +107,28 @@ async function fixture(t, { waitForFinal = Promise.resolve(), complete = true, t
     assert.equal(exchanges.length, 1);
     return exchanges[0];
   };
-  return { post, sent, trace };
+  return { post, sent, trace, base };
 }
+
+test('409 связывает ответ с трассировкой и допускает явный сброс одной записи', async t => {
+  const { post, sent, trace, base } = await fixture(t, { complete: false });
+  const request = () => post(false, false, { sessionId: 'blocked' });
+  const response = await request();
+  assert.equal(response.status, 409);
+  const { error } = await response.json();
+  assert.equal(error.code, 'recovery_pending');
+  assert.equal(error.diagnosticId, (await trace()).id);
+  const reset = authorization => fetch(base + '/v1/recoveries/' + error.diagnosticId + '/reset', {
+    method: 'POST', headers: { authorization }
+  });
+  assert.equal((await reset('')).status, 401);
+  await (await request()).json();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(await (await reset('Bearer local-fixture')).json(), { reset: 1 });
+  assert.equal((await reset('Bearer local-fixture')).status, 404);
+  await (await request()).json();
+  assert.equal(sent.length, 2);
+});
 
 async function* frames(stream) {
   let pending = '';

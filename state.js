@@ -51,6 +51,8 @@ function isRecovery(value) {
         Array.isArray(post[field]) && post[field].every(item => typeof item === 'string')) &&
       (post.clientNames === undefined || post.role === 'user' &&
         Array.isArray(post.clientNames) && post.clientNames.every(name => typeof name === 'string')) &&
+      (post.closedToolParent === undefined || post.role === 'tool' &&
+        typeof post.closedToolParent === 'string' && post.closedToolParent.length > 0) &&
       (post.ignoredToolRows === undefined || post.role === 'tool' &&
         Array.isArray(post.ignoredToolRows) && post.ignoredToolRows.every(id => typeof id === 'string' && id)) &&
       (post.serverDecisions === undefined || Array.isArray(post.serverDecisions) &&

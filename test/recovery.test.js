@@ -279,6 +279,104 @@ test('Восстановленный клиентский вызов остаё�
   assert.equal(service.posts.length, 1);
 });
 
+async function interruptedToolFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-ignored-tool-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const service = fixture();
+  const bindings = () => new SessionBindings(dir, key);
+  const ask = messages => service.connect(bindings(), { tools: [{ name: 'lookup' }] })(messages);
+  const question = user('Проверь результат');
+  const call = message('call', 'question', 'assistant', { tool_calls: [
+    { id: 'lookup-id', function: { name: 'client_lookup', arguments: '{}' } }
+  ] });
+  service.responses.push(sse(echo('question', null), { ...call, finished: true }));
+  const answer = await ask([question]);
+  const result = { role: 'tool', id: 'lookup-id', status: 'ok', content: 'Данные инструмента' };
+  const input = [question, answer, result];
+  service.setHistory([call]);
+  service.responses.push(sse());
+  await assert.rejects(ask(input), { code: 'incomplete_stream' });
+  const ignored = message('closed', call.uuid, 'tool', { tool_call_id: result.id, status: 'ignored', content: null });
+  const checkpoint = message('compact', ignored.uuid, 'user', 'Сводка');
+  service.setHistory([call, ignored, checkpoint, reply('auxiliary-answer', checkpoint.uuid, 'Служебный ответ')]);
+  return { service, ask, bindings, input, ignored, call };
+}
+
+test('После перезапуска закрытый вызов восстанавливает результат без повторного tool POST', async t => {
+  const { service, ask, bindings, input, ignored } = await interruptedToolFixture(t);
+  const restored = reply('restored-answer', 'restored', 'Готово');
+  service.responses.push(sse(echo('restored', ignored.uuid), { ...restored, finished: true }));
+  assert.equal((await ask(input)).content, 'Готово');
+  assert.deepEqual(service.posts.map(post => [post.role, post.parent_uuid]), [
+    ['user', null], ['tool', 'call'], ['user', ignored.uuid]
+  ]);
+  assert.ok(service.posts.at(-1).content.includes(input.at(-1).content));
+  const state = bindings().get(JSON.stringify(['OpenAI', 'recovery']));
+  assert.equal(state.parent, restored.uuid);
+  assert.equal(state.recoveries, undefined);
+});
+
+test('После ignored уточнение сохраняет результат и продолжает от него после второго обрыва', async t => {
+  const { service, ask, input, ignored, call } = await interruptedToolFixture(t);
+  const request = [...input, user('Уточнение')];
+  const restored = message('restored', ignored.uuid, 'user', '');
+  service.responses.push(() => {
+    restored.content = service.posts.at(-1).content;
+    assert.ok(restored.content.includes(input.at(-1).content));
+    assert.equal(service.posts.at(-1).no_generate, true);
+    return sse(echo(restored.uuid, ignored.uuid));
+  }, () => {
+    service.setHistory([call, ignored, restored, message('next', restored.uuid, 'user', 'Уточнение')]);
+    return sse(echo('next', restored.uuid));
+  });
+  await assert.rejects(ask(request), { code: 'recovery_pending' });
+  const done = reply('done', 'next', 'Ответ на уточнение');
+  service.setHistory([call, ignored, restored, message('next', restored.uuid, 'user', 'Уточнение'), done]);
+  assert.equal((await ask(request)).content, done.content.content);
+  assert.deepEqual(service.posts.map(post => [post.role, post.parent_uuid]), [
+    ['user', null], ['tool', call.uuid], ['user', ignored.uuid], ['user', restored.uuid]
+  ]);
+});
+
+test('Новый вопрос после закрытого вызова продолжает ту же беседу', async t => {
+  const { service, ask, input, ignored } = await interruptedToolFixture(t);
+  const question = user('Продолжай с нового вопроса');
+  service.responses.push(sse(echo('next', ignored.uuid), { ...reply('answer', 'next', 'Продолжаю'), finished: true }));
+  assert.equal((await ask([...input.slice(0, -1), question])).content, 'Продолжаю');
+  assert.equal(service.posts.at(-1).content, question.content);
+  assert.equal(service.posts.at(-1).parent_uuid, ignored.uuid);
+});
+
+test('Конкурирующий результат того же вызова оставляет recovery на сверку', async t => {
+  const { service, ask, input, ignored, call } = await interruptedToolFixture(t);
+  const competing = { ...ignored, uuid: 'other', content: { ...ignored.content, status: 'ok', content: 'Другие данные' } };
+  service.setHistory([call, ignored, competing]);
+  await assert.rejects(ask(input), { code: 'recovery_pending' });
+  assert.equal(service.posts.length, 2);
+});
+
+test('Сброс по старой диагностике сохраняет обновлённую запись и соседнюю ветку', async t => {
+  const { bindings } = await interruptedToolFixture(t);
+  const store = bindings();
+  const bridge = new Bridge(undefined, store);
+  const id = JSON.stringify(['OpenAI', 'recovery']);
+  const state = store.get(id);
+  const [original] = state.recoveries;
+  const token = record => bridge.describeRecovery(new Fault(409, 'recovery_pending', ''), id, [record]).diagnosticId;
+  const oldId = token(original);
+  const updated = structuredClone(original);
+  updated.posts[0].acks.push('new-ack');
+  const sibling = { ...original, base: { ...original.base, parent: 'sibling' } };
+  store.set(id, { ...state, recoveries: [sibling, updated] });
+  assert.throws(() => bridge.resetRecovery(oldId), { status: 404 });
+  const currentId = token(updated);
+  bridge.conversationQueue.set(conversation, Promise.resolve());
+  assert.throws(() => bridge.resetRecovery(currentId), { code: 'session_busy' });
+  bridge.conversationQueue.delete(conversation);
+  assert.deepEqual(bridge.resetRecovery(currentId), { reset: 1 });
+  assert.deepEqual(store.get(id), { ...state, recoveries: [sibling] });
+});
+
 async function reanchoredFixture(ignoredStatus = 'ignored') {
   const service = fixture();
   const bindings = new Map();

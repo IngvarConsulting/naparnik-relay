@@ -297,6 +297,8 @@ export function createServer({ connection = load(), upstream, persist = save, mo
         if (typeof localKey !== 'string' || !localKey ||
             (req.headers.authorization !== 'Bearer ' + localKey && req.headers['x-api-key'] !== localKey))
           throw new Fault(401, 'authentication_error', 'Скопируйте локальный API key из панели.');
+        const recoveryReset = method === 'POST' && path.match(/^\/v1\/recoveries\/([0-9a-f-]{36})\/reset$/);
+        if (recoveryReset) return send(bridge.resetRecovery(recoveryReset[1]));
         if (nativeDelete) {
           if (!key) throw new Fault(503, 'account_required', 'Подключите 1С:Напарник в панели шлюза.');
           if (busy) throw sessionBusy();
@@ -465,6 +467,7 @@ export function createServer({ connection = load(), upstream, persist = save, mo
       } else {
         error = { error: { message: msg, type: code, code, ...(e.diagnosticId && { diagnosticId: e.diagnosticId }) } };
       }
+      if (code === 'recovery_pending' && trace) error.error.diagnosticId = e.diagnosticId ?? trace.id;
       if (res.headersSent) {
         trace?.record('client', { kind: 'sse', event: anthropic ? 'error' : undefined, body: error });
         res.end((anthropic ? 'event: error\n' : '') + 'data: ' + JSON.stringify(error) + '\n\n');

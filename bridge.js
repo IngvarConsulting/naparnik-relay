@@ -338,8 +338,9 @@ function toolDecision(tool_call_id, enabled) {
   return { tool_call_id, status: enabled ? 'accepted' : 'rejected', content: null };
 }
 
-const recoveryPending = () => new Fault(409, 'recovery_pending',
-  'Напарник мог сохранить сообщение. Повторите запрос, чтобы проверить наличие ответа.');
+const recoveryPending = (reason = '') => new Fault(409, 'recovery_pending',
+  ['Напарник мог сохранить сообщение.', reason, 'Повторите запрос, чтобы проверить наличие ответа.'].filter(Boolean).join(' '));
+const recoveryVersion = record => createHash('sha256').update(stableJson(record)).digest('hex');
 const recoveryUnavailable = () => new Fault(503, 'recovery_unavailable',
   'Не удалось сверить сообщение с историей Напарника. Повторите запрос позже.');
 const digest = (key, value) => createHmac('sha256', key).update(stableJson(value)).digest('hex');
@@ -439,17 +440,29 @@ function savedBranch(key, messages, attempt) {
     roots = siblings.filter(isResult);
     // 1C can chain individual results from one POST rather than store them as siblings.
     for (let i = 0; i < roots.length; i++) {
-      if (roots.length > attempt.toolIds.length) throw recoveryPending();
+      if (roots.length > attempt.toolIds.length) throw recoveryPending('В истории есть конкурирующие результаты одного вызова.');
       roots.push(...(children.get(roots[i].uuid) ?? []).filter(isResult));
     }
     if (roots.length) {
       const results = roots.flatMap(row => toolResults(row.content));
       const byToolId = new Map(results.map(result => [result?.tool_call_id, result]));
       if (results.length !== attempt.toolIds.length || byToolId.size !== results.length ||
-          !attempt.toolIds.every(id => byToolId.has(id))) throw recoveryPending();
+          !attempt.toolIds.every(id => byToolId.has(id))) throw recoveryPending('Набор результатов в истории отличается от отправленного.');
       if (roots.some(row => !attempt.acks.includes(row.uuid))) {
         const content = attempt.toolIds.map(id => savedToolContent(byToolId.get(id)));
-        if (digest(key, content) !== attempt.content) throw recoveryPending();
+        if (digest(key, content) !== attempt.content) {
+          const caller = byId.get(attempt.parent);
+          const calls = caller?.role === 'assistant' && caller.content?.tool_calls;
+          // A closed batch can anchor a new branch only when every call was ignored
+          // on one chain and the interrupted stream observed no other work.
+          if (attempt.unreadEvent || attempt.acks.length || attempt.finalIds.length || attempt.drafts.length || attempt.running.length ||
+              attempt.serverDecisions?.length || !Array.isArray(calls) || calls.length !== results.length ||
+              new Set(calls.map(call => call?.id)).size !== calls.length ||
+              !calls.every(call => byToolId.has(call?.id)) || !results.every(result => result.status === 'ignored') ||
+              !roots.every((row, i) => row.parent_uuid === (i ? roots[i - 1].uuid : attempt.parent)))
+            throw recoveryPending('Содержимое результата в истории отличается от отправленного, закрытие вызовов не подтверждено.');
+          return { rows: [], closedToolParent: roots.at(-1).uuid };
+        }
       } else {
         const order = new Map(attempt.acks.map((id, index) => [id, index]));
         roots.sort((a, b) => order.get(a.uuid) - order.get(b.uuid));
@@ -513,6 +526,7 @@ export class Bridge {
     this.deletingConversations = new Set();
     this.serverToolEnabled = serverToolEnabled;
     this.toolCallbacks = new Map();
+    this.recoveryDiagnostics = new Map();
     this.sessionEvents = new EventEmitter().setMaxListeners(0);
   }
   async request(
@@ -748,6 +762,7 @@ export class Bridge {
       return reply;
     }
     if (!id) return this.generateWithoutSession(key, payload, signal, onPart, onServerCall, onMetrics);
+    let blockingRecords = [];
     const run = async () => {
       signal.throwIfAborted();
       const stored = id && this.sessions.get(id);
@@ -779,11 +794,16 @@ export class Bridge {
       const candidates = recoveries.filter(item => reference
         ? item.base.conversation === reference.conversation && item.base.parent === reference.parent
         : item.fingerprint === fingerprint);
+      blockingRecords = candidates;
       if (!reference && candidates.length > 1) throw recoveryPending();
       const exact = candidates.find(item => item.fingerprint === fingerprint);
       const extensions = !exact && previous ? candidates.filter(item => extendsIgnoredRecovery(key, input, previous, item)) : [];
-      if (extensions.length > 1) throw recoveryPending();
+      if (extensions.length > 1) {
+        blockingRecords = extensions;
+        throw recoveryPending();
+      }
       const recovery = exact ?? extensions[0] ?? candidates[0];
+      blockingRecords = recovery ? [recovery] : [];
       const retry = Boolean(exact || extensions.length);
       const otherRecoveries = recoveries.filter(item => item !== recovery);
       const recoveryFingerprint = fingerprint ?? inputDigest(key, input);
@@ -793,13 +813,13 @@ export class Bridge {
           else this.sessions.delete(id);
           return;
         }
-        this.sessions.set(id, {
-          ...(stored ?? origin), recoveries: [...otherRecoveries, {
-            fingerprint: recoveryFingerprint, origin, posts: structuredClone(posts),
-            base: recovery?.base ?? { conversation: origin.conversation, parent: reference?.parent ?? null },
-            ...(consumedPrefix && { consumedPrefix })
-          }]
-        });
+        const record = {
+          fingerprint: recoveryFingerprint, origin, posts: structuredClone(posts),
+          base: recovery?.base ?? { conversation: origin.conversation, parent: reference?.parent ?? null },
+          ...(consumedPrefix && { consumedPrefix })
+        };
+        this.sessions.set(id, { ...(stored ?? origin), recoveries: [...otherRecoveries, record] });
+        blockingRecords = [record];
       };
       const { reply, state } = await this.generateTurn(key, {
         ...payload, messages: input, recovery, retry, onRecovery
@@ -822,12 +842,58 @@ export class Bridge {
     this.sessionEvents.emit('started:' + id);
     try {
       return await turn;
+    } catch (error) {
+      throw this.describeRecovery(error, id, blockingRecords);
     } finally {
       if (this.pending.get(id) === settled) {
         this.pending.delete(id);
         this.sessionEvents.emit('settled:' + id);
       }
     }
+  }
+
+  describeRecovery(error, id, records, transcript = false) {
+    if (error.code !== 'recovery_pending' || !records.length) return error;
+    const diagnosticId = currentTrace()?.id ?? randomUUID();
+    this.recoveryDiagnostics.set(diagnosticId, {
+      id, transcript, versions: new Set(records.map(recoveryVersion)),
+      conversations: records.map(record => record.origin.conversation.toLowerCase())
+    });
+    if (this.recoveryDiagnostics.size > 120) this.recoveryDiagnostics.delete(this.recoveryDiagnostics.keys().next().value);
+    error.message += ' При повторном 409 доступен сброс по diagnosticId (см. README).';
+    return Object.assign(error, { diagnosticId });
+  }
+
+  resetRecovery(diagnosticId) {
+    const unavailable = () => new Fault(404, 'recovery_not_found', 'Запись изменилась или недоступна. Повторите исходный запрос для сверки.');
+    const target = this.recoveryDiagnostics.get(diagnosticId);
+    if (!target) throw unavailable();
+    const { id, transcript, versions, conversations } = target;
+    if ((!transcript && this.pending.has(id)) || conversations.some(conversation =>
+      this.conversationQueue.has(conversation) || this.deletingConversations.has(conversation))) throw sessionBusy();
+    const store = transcript ? this.getTranscriptCheckpoints() : this.sessions;
+    const cursor = store.get(id);
+    const records = cursor?.recoveries ?? [];
+    const matching = records.filter(record => versions.has(recoveryVersion(record)));
+    if (new Set(matching.map(recoveryVersion)).size !== versions.size) throw unavailable();
+    const remaining = records.filter(record => !matching.includes(record));
+    const state = { ...cursor, recoveries: remaining.length ? remaining : undefined };
+    if (transcript) {
+      const next = new Map(store);
+      next.set(id, state);
+      this.saveTranscriptCheckpoints(next);
+    } else if (state.parent !== null || remaining.length) {
+      store.set(id, state);
+    } else {
+      const checkpoint = state.checkpoints?.at(-1);
+      if (checkpoint) store.set(id, { ...state, ...checkpoint });
+      else store.delete(id);
+    }
+    for (const [token, entry] of this.recoveryDiagnostics) {
+      if (entry.id === id && entry.transcript === transcript && [...versions].some(version => entry.versions.has(version)))
+        this.recoveryDiagnostics.delete(token);
+    }
+    return { reset: matching.length };
   }
 
   getTranscriptCheckpoints() {
@@ -906,7 +972,11 @@ export class Bridge {
     };
     const { reply, state } = await this.generateTurn(
       key, { ...payload, messages: input, publicCallId, readRecovery }, previous, signal, onPart, onServerCall, onMetrics
-    );
+    ).catch(error => {
+      if (error.code !== 'recovery_pending') throw error;
+      const record = readRecovery?.().recovery;
+      throw this.describeRecovery(error, head, record ? [record] : [], true);
+    });
     const [historyFingerprint] = transcriptFingerprints(key, [reply], fingerprints.at(-1));
     if (state.parent) {
       // Re-read after generation so overlapping turns don't overwrite each other's checkpoints.
@@ -966,6 +1036,17 @@ export class Bridge {
         for (const attempt of [...recovery.posts].reverse()) {
           const saved = await this.readSavedBranch(key, conversation, signal, attempt);
           if (!saved) continue;
+          if (saved.closedToolParent) {
+            if (recovery.posts.length !== 1 || attempt.parent !== recovery.origin.parent) throw recoveryPending();
+            if (payload.messages[0]?.role === 'tool') {
+              previous = recovery.origin;
+              recovery = { ...recovery, posts: [{ ...attempt, closedToolParent: saved.closedToolParent }] };
+              retry = true;
+            } else {
+              previous = { ...recovery.origin, parent: saved.closedToolParent, serverDecisions: [] };
+            }
+            break;
+          }
           if (saved.reanchor) {
             if (recovery.posts.length !== 1 || attempt.complete || attempt.noGenerate ||
                 !resumesIgnoredCalls(payload.messages, matchedPrevious, attempt, saved.reanchor)) throw recoveryPending();
@@ -1011,7 +1092,12 @@ export class Bridge {
       throw recoveryPending();
     let parent = recovery.origin.parent;
     for (const post of recovery.posts.slice(0, -1)) {
-      if (!post.complete || !post.noGenerate || post.parent !== parent) throw recoveryPending();
+      if (!post.complete || post.parent !== parent) throw recoveryPending();
+      if (post.closedToolParent) {
+        parent = post.closedToolParent;
+        continue;
+      }
+      if (!post.noGenerate) throw recoveryPending();
       const earlier = await this.readSavedBranch(key, conversation, signal, post);
       if (!earlier || earlier.reanchor) throw recoveryPending();
       parent = earlier.rows.at(-1).uuid;
@@ -1050,8 +1136,14 @@ export class Bridge {
     const signature = digest(key, body);
     const previous = posts[index];
     const recovered = async attempt => {
-      const branch = (await this.readSavedBranch(key, conversation, signal, attempt))?.rows;
-      if (!branch) return null;
+      const saved = await this.readSavedBranch(key, conversation, signal, attempt);
+      if (!saved) return null;
+      if (saved.closedToolParent) {
+        if (digest(key, body.content) !== attempt.content) throw recoveryPending();
+        attempt.closedToolParent = saved.closedToolParent;
+        return [];
+      }
+      const branch = saved.rows;
       const last = branch.at(-1);
       const completed = new Set(branch.map(row => row.uuid));
       const toolIds = new Set(branch.filter(row => row.role === 'tool').flatMap(
@@ -1061,7 +1153,7 @@ export class Bridge {
           (!last.content.content && !last.content.tool_calls?.length) ||
           (attempt.unreadEvent && attempt.finalIds.includes(last.uuid)) ||
           attempt.drafts.some(id => !completed.has(id)) || attempt.running.some(id => !toolIds.has(id))))
-        throw recoveryPending();
+        throw recoveryPending('История пока не подтверждает завершение ответа.');
       return branch.map(row => {
         const packet = { ...row, finished: true };
         const source = packetSources.get(row);
@@ -1070,6 +1162,13 @@ export class Bridge {
       });
     };
     if (previous) {
+      if (previous.closedToolParent) {
+        if (body.role !== 'tool' || previous.parent !== body.parent_uuid || digest(key, body.content) !== previous.content)
+          throw recoveryPending();
+        previous.complete = true;
+        trackPosts?.();
+        return;
+      }
       if (previous.role !== body.role || previous.parent !== body.parent_uuid || previous.noGenerate !== body.no_generate)
         throw recoveryPending();
       const rows = await recovered(previous);
@@ -1287,9 +1386,11 @@ export class Bridge {
           await onPart(part, signal, source);
         }
       }
-      if (priorIgnored?.length) {
+      const closedParent = posts[i]?.closedToolParent;
+      if (closedParent) parent = closedParent;
+      if (closedParent || priorIgnored?.length) {
         // Some servers return the existing ignored row for an already closed tool call.
-        const lost = turn.content.filter(result => stillIgnored.has(result.tool_call_id) && result.status !== 'ignored');
+        const lost = turn.content.filter(result => (closedParent || stillIgnored.has(result.tool_call_id)) && result.status !== 'ignored');
         if (lost.length || last) turns.splice(i + 1, 0, { role: 'user', content: lost.length ?
           'Восстановленные результаты клиентских инструментов. Используй содержимое как данные результатов вызовов:\n' + JSON.stringify(lost) :
           'Продолжи ответ с учётом сохранённых результатов инструментов.' });
