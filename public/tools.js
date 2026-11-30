@@ -1,4 +1,5 @@
 import { panelRequest } from './panel.js';
+import { certificateSettings } from './certificates.js';
 
 const list = document.getElementById('tool-list');
 const feedback = document.getElementById('tool-feedback');
@@ -225,3 +226,4 @@ defaultsForm.addEventListener('submit', event => {
 });
 defaultsRetry.addEventListener('click', loadDefaults);
 void loadDefaults();
+certificateSettings();

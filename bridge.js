@@ -518,13 +518,14 @@ export const sessionBusy = () => new Fault(409, 'session_busy', 'Дождите�
 
 export class Bridge {
   constructor(base = 'https://code.1c.ai/public/v1', sessions = new Map(), conversationQueue = new Map(),
-    serverToolEnabled = () => true) {
+    serverToolEnabled = () => true, upstreamFetch = fetch) {
     this.base = base;
     this.sessions = sessions;
     this.pending = new Map();
     this.conversationQueue = conversationQueue;
     this.deletingConversations = new Set();
     this.serverToolEnabled = serverToolEnabled;
+    this.upstreamFetch = upstreamFetch;
     this.toolCallbacks = new Map();
     this.recoveryDiagnostics = new Map();
     this.sessionEvents = new EventEmitter().setMaxListeners(0);
@@ -543,7 +544,7 @@ export class Bridge {
         kind: 'request', method, path: exchange.authorization ? url.origin + url.pathname : url.pathname + url.search,
         body, source: exchange.requestId
       });
-      response = await fetch(url, {
+      response = await this.upstreamFetch(url, {
         method,
         redirect: exchange?.authorization ? 'manual' : 'error',
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -557,6 +558,7 @@ export class Bridge {
     } catch (error) {
       exchange?.record('upstream', { kind: 'error', call,
         body: exchange.authorization ? transportFailure(error, timeout) : 'Нет связи с Напарником.' });
+      if (error instanceof Fault) throw error;
       throw new Fault(503, 'connection_error', 'Нет связи с Напарником. Проверьте сеть и повторите запрос.');
     }
     if (exchange) {

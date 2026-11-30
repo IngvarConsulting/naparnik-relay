@@ -5,6 +5,37 @@ let state,
   toastTimer,
   opening = true,
   pending = false;
+let retryAccountKey;
+let certificateRequest;
+function openCertificateWindow() {
+  const popup = window.open('/certificate-trust.html', 'relay-certificate', 'popup,width=540,height=620,resizable=yes');
+  popup?.focus();
+  return popup;
+}
+$('certificate-notice').querySelector('a').addEventListener('click', event => {
+  if (state?.mode !== 'desktop' && openCertificateWindow()) event.preventDefault();
+});
+function showCertificate(request) {
+  if (!request || request.id === certificateRequest?.id) return;
+  certificateRequest = request;
+  $('certificate-notice').hidden = false;
+  if (state?.mode !== 'desktop') openCertificateWindow();
+}
+
+async function checkCertificate() {
+  const { pending: request, trusted } = await api('certificates');
+  if (request) return showCertificate(request);
+  if (!certificateRequest || pending) return;
+  const approved = trusted.some(cert => cert.fingerprint === certificateRequest.fingerprint);
+  certificateRequest = undefined;
+  $('certificate-notice').hidden = true;
+  const retryLogin = approved && retryAccountKey && retryAccountKey === $('secret').value && !$('auth').hidden;
+  retryAccountKey = undefined;
+  if (retryLogin) await account(false);
+  else if (approved) await update(true);
+}
+const certificateChanges = new BroadcastChannel('relay-certificates');
+certificateChanges.onmessage = () => checkCertificate().catch(e => toast(e.message));
 function toast(message) {
   clearTimeout(toastTimer);
   $('toast').textContent = message;
@@ -18,6 +49,7 @@ function pick(p) {
 }
 function render(data) {
   state = data;
+  showCertificate(data.certificateRequest);
   const ok = data.configured && data.limits && !data.problem;
   const exhausted = data.problem?.code === 'budget_exceeded' ||
     (ok && Object.values(data.limits).some((x) => x.used_percent >= 100));
@@ -145,6 +177,10 @@ async function account(remove) {
     toast(remove ? 'Аккаунт отключён' : 'Аккаунт подключён');
   } catch (e) {
     showAuthError(e.message, e.diagnosticId);
+    if (e.code === 'certificate_trust_required') {
+      retryAccountKey = $('secret').value;
+      await checkCertificate().catch(error => showAuthError(error.message));
+    }
   } finally {
     pending = false;
     $('connect').disabled = $('unlink').disabled = false;
@@ -186,8 +222,11 @@ try {
   }
   await update(true);
   setInterval(() => {
-    if (!document.hidden && $('auth').hidden)
-      update(Boolean(state?.configured && Date.now() - new Date(state.checked).getTime() > 60000));
+    if (certificateRequest && !pending) checkCertificate().catch(() => {});
+    else if (!document.hidden && $('auth').hidden)
+      update(Boolean(state?.configured && state.problem?.code !== 'certificate_trust_required' &&
+        Date.now() - new Date(state.checked).getTime() > 60000));
+    else if (!document.hidden && !pending) checkCertificate().catch(() => {});
   }, 5000);
 } catch (e) {
   offline(e);

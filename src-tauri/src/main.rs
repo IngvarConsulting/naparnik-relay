@@ -257,6 +257,7 @@ fn panel_title(app: &AppHandle) -> String {
 
 #[derive(Clone, Copy)]
 enum AuxiliaryPanel {
+    Certificate,
     Tools,
     Trace,
     BeforeSignIn,
@@ -266,6 +267,7 @@ enum AuxiliaryPanel {
 impl AuxiliaryPanel {
     fn from_url(url: &tauri::Url) -> Option<Self> {
         match url.path() {
+            "/certificate-trust.html" => Some(Self::Certificate),
             "/tools.html" => Some(Self::Tools),
             "/trace.html" => Some(Self::Trace),
             "/before-sign-in.html" => Some(Self::BeforeSignIn),
@@ -276,6 +278,12 @@ impl AuxiliaryPanel {
 
     fn open(self, app: &AppHandle, url: tauri::Url) -> tauri::Result<()> {
         let (label, title, size, minimum) = match self {
+            Self::Certificate => (
+                "certificate",
+                "Подтверждение сертификата · Naparnik Relay",
+                (540., 620.),
+                (360., 360.),
+            ),
             Self::Tools => (
                 "tools",
                 "Настройки · Naparnik Relay",
@@ -319,6 +327,18 @@ impl AuxiliaryPanel {
             .center()
             .on_navigation(move |next| {
                 if handle.state::<Service>().serves(next) {
+                    if matches!(self, Self::Certificate)
+                        && next.path() == "/certificate-trust.html"
+                        && next.query() == Some("finished")
+                    {
+                        schedule_window_action(&handle, move |app| {
+                            if let Some(window) = app.get_webview_window(label) {
+                                window.close()?;
+                            }
+                            Ok(())
+                        });
+                        return false;
+                    }
                     if matches!(self, Self::BeforeSignIn)
                         && next.path() == "/"
                         && next.query().is_none()
@@ -361,7 +381,7 @@ impl AuxiliaryPanel {
             Self::AuthDiagnostics => url
                 .query_pairs()
                 .find_map(|(name, value)| (name == "attempt").then(|| value.into_owned())),
-            Self::Tools | Self::Trace | Self::BeforeSignIn => None,
+            Self::Tools | Self::Trace | Self::BeforeSignIn | Self::Certificate => None,
         };
         url.set_query(None);
         url.set_fragment(None);
@@ -397,12 +417,20 @@ fn schedule_window_action(
 fn read_startup(
     out: impl io::Read + Send + 'static,
     timeout: Duration,
+    on_certificate_request: impl Fn() + Send + 'static,
 ) -> Result<tauri::Url, DesktopError> {
     let (reply, startup) = mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
+        let mut reader = BufReader::new(out);
         let mut line = String::new();
-        let result = BufReader::new(out).read_line(&mut line).map(|_| line);
-        let _ = reply.send(result);
+        let result = reader.read_line(&mut line).map(|_| line);
+        if reply.send(result).is_ok() {
+            for event in reader.lines().map_while(Result::ok) {
+                if event == "certificate-request" {
+                    on_certificate_request();
+                }
+            }
+        }
     })?;
     let line = startup
         .recv_timeout(timeout)
@@ -455,7 +483,28 @@ fn start_service(app: &AppHandle, attempt: u64) -> Result<Option<tauri::Url>, De
     if !app.state::<Service>().attach(attempt, child) {
         return Ok(None);
     }
-    read_startup(stdout, STARTUP_TIMEOUT).map(Some)
+    let handle = app.clone();
+    read_startup(stdout, STARTUP_TIMEOUT, move || {
+        let app = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            let service = app.state::<Service>();
+            let current = service.lock();
+            if current.attempt != attempt {
+                return;
+            }
+            let ServiceState::Running { origin, .. } = &current.state else {
+                return;
+            };
+            let Ok(url) =
+                tauri::Url::parse(origin).and_then(|base| base.join("/certificate-trust.html"))
+            else {
+                return;
+            };
+            drop(current);
+            AuxiliaryPanel::Certificate.schedule(&app, url);
+        });
+    })
+    .map(Some)
 }
 
 fn service_error(app: &AppHandle, error: impl std::fmt::Display) {
@@ -689,9 +738,23 @@ mod tests {
     #[test]
     fn startup_reads_the_local_address() {
         let reply = br#"{"url":"http://127.0.0.1:47831/#fake-token"}"#;
-        let url = read_startup(&reply[..], Duration::from_secs(1)).expect("valid startup reply");
+        let url =
+            read_startup(&reply[..], Duration::from_secs(1), || {}).expect("valid startup reply");
         assert_eq!(url.host_str(), Some("127.0.0.1"));
         assert_eq!(url.fragment(), Some("fake-token"));
+    }
+
+    #[test]
+    fn certificate_notification_after_startup_is_delivered() {
+        let reply = b"{\"url\":\"http://127.0.0.1:47831\"}\ncertificate-request\n";
+        let (sent, received) = mpsc::channel();
+        read_startup(&reply[..], Duration::from_secs(1), move || {
+            let _ = sent.send(());
+        })
+        .expect("valid startup reply");
+        received
+            .recv_timeout(Duration::from_secs(1))
+            .expect("certificate notification");
     }
 
     #[test]
@@ -706,7 +769,7 @@ mod tests {
         }
 
         let (release, silent) = mpsc::channel();
-        let result = read_startup(Silent(silent), Duration::from_millis(20));
+        let result = read_startup(Silent(silent), Duration::from_millis(20), || {});
         drop(release);
         let error = result.expect_err("silent child must time out");
         assert_eq!(

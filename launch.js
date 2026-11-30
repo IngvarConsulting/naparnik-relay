@@ -42,7 +42,8 @@ if (!(await running())) {
   for (let i = 0; i < 35 && !(await running()); i++) await new Promise((resolve) => setTimeout(resolve, 100));
 }
 if (!(await running())) throw Error('Шлюз не запустился. Проверьте порт командой npm run serve.');
-const url = origin + '/#' + state.admin;
+const page = process.argv.includes('--certificate') ? '/certificate-trust.html' : '/';
+const url = origin + page + '#' + state.admin;
 const opener =
   process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'rundll32' : 'xdg-open';
 const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url];

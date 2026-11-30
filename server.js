@@ -1,20 +1,25 @@
 import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { CertificateTrust } from './certificate-trust.js';
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Bridge, Fault, MODEL, defaultConversationSettings, normalize, requireInput, sessionBusy } from './bridge.js';
 import { completion } from './formats.js';
 import { join } from 'node:path';
 import { SessionTitles } from './session-titles.js';
 import { ToolMonitor } from './tool-monitor.js';
 import { serverToolEnabled, serverToolOptions } from './server-tools.js';
-import { redactTraceText, runTrace, TraceStore } from './trace-store.js';
+import { currentTrace, redactTraceText, runTrace, TraceStore } from './trace-store.js';
 import { load, save, port, origin, dir, SessionBindings } from './state.js';
 
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
   ['/app.js', ['app.js', 'text/javascript']],
   ['/panel.js', ['panel.js', 'text/javascript']],
+  ['/certificates.js', ['certificates.js', 'text/javascript']],
+  ['/certificate-trust.html', ['certificate-trust.html', 'text/html']],
+  ['/certificate-window.js', ['certificate-window.js', 'text/javascript']],
   ['/before-sign-in.html', ['before-sign-in.html', 'text/html']],
   ['/auth-diagnostics.html', ['auth-diagnostics.html', 'text/html']],
   ['/auth-diagnostics.js', ['auth-diagnostics.js', 'text/javascript']],
@@ -67,15 +72,20 @@ function conversationSettings(value, defaults) {
 }
 
 export function createServer({ connection = load(), upstream, persist = save, monitor = new ToolMonitor(), profileDir = dir,
-  mode = 'standalone' } = {}) {
+  mode = 'standalone', onCertificateRequest, certificateNetwork } = {}) {
   const sessionTitles = new SessionTitles();
   const conversationQueue = new Map();
   const traces = new TraceStore();
   const traceConversations = new Map();
   const authorizationDiagnostics = new Map();
+  const certificates = new CertificateTrust(connection.trustedCertificates, trustedCertificates => {
+    const next = { ...connection, trustedCertificates };
+    persist(next);
+    connection = next;
+  }, () => onCertificateRequest?.({ fromPanel: Boolean(currentTrace()?.authorization) }), certificateNetwork);
   function newBridge(key) {
     return new Bridge(upstream, key ? new SessionBindings(profileDir, key) : undefined, conversationQueue,
-      name => serverToolEnabled(connection.serverTools, name));
+      name => serverToolEnabled(connection.serverTools, name), (url, options) => certificates.request(url, options));
   }
   let key = connection.upstream,
     bridge = newBridge(key),
@@ -157,11 +167,13 @@ export function createServer({ connection = load(), upstream, persist = save, mo
   }
   function status() {
     return {
+      mode,
       configured: Boolean(key),
       saved: Boolean(connection.upstream),
       limits,
       checked,
       problem,
+      certificateRequest: certificates.current()?.view ?? null,
       recent,
       origin,
       model: MODEL,
@@ -222,6 +234,19 @@ export function createServer({ connection = load(), upstream, persist = save, mo
           send({ stopping: true });
           server.close();
           return;
+        }
+        if (path === '/panel/certificates' || path === '/panel/certificates/dismiss') {
+          if (path === '/panel/certificates' && method === 'GET') return send(certificates.list());
+          if (method === 'POST') {
+            const input = await body(req);
+            certificates.decide(input?.id, path === '/panel/certificates');
+            return send(certificates.list());
+          }
+          if (path === '/panel/certificates' && method === 'DELETE') {
+            const input = await body(req);
+            certificates.revoke(input?.fingerprint);
+            return send(certificates.list());
+          }
         }
         if (path === '/panel/tools') {
           if (method === 'GET') return send(toolOptions());
@@ -477,7 +502,14 @@ export function createServer({ connection = load(), upstream, persist = save, mo
   return server;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  createServer({ monitor: new ToolMonitor(join(dir, 'tools.json')) })
+  createServer({ monitor: new ToolMonitor(join(dir, 'tools.json')), onCertificateRequest({ fromPanel }) {
+    if (fromPanel) return;
+    const launcher = spawn(process.execPath, [fileURLToPath(new URL('./launch.js', import.meta.url)), '--certificate'], {
+      stdio: 'ignore', windowsHide: true
+    });
+    launcher.on('error', error => console.error('Не удалось открыть окно доверия:', error.message));
+    launcher.unref();
+  } })
     .on('error', (e) => {
       console.error('Ошибка запуска:', e.message);
       process.exitCode = 1;

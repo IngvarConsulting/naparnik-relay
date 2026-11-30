@@ -13,6 +13,7 @@ export async function panelRequest(path, method = 'GET', data, { keepalive = fal
   const value = await response.json().catch(() => null);
   if (!response.ok || value === null) {
     const error = new Error(value?.error?.message || 'Шлюз вернул ошибку.');
+    error.code = value?.error?.code;
     if (typeof value?.error?.diagnosticId === 'string') error.diagnosticId = value.error.diagnosticId;
     throw error;
   }

@@ -58,11 +58,17 @@ with tempfile.TemporaryDirectory() as tmp:
         req = urllib.request.Request(url + "/panel/session", data=json.dumps({"token":config["admin"]}).encode(), headers={"X-Relay-Panel":"1","Content-Type":"application/json"})
         assert json.load(panel.open(req))["ok"]
         assert json.load(panel.open(urllib.request.Request(url+"/panel/state",headers={"X-Relay-Panel":"1"})))["configured"] is False
+        certificates = urllib.request.Request(url + "/panel/certificates", headers={"X-Relay-Panel": "1"})
+        assert json.load(panel.open(certificates)) == {"trusted": [], "pending": None}
+        certificate_page = panel.open(url + "/certificate-trust.html").read()
+        assert b'id="certificate-approve"' in certificate_page and b'/certificate-window.js' in certificate_page
+        assert b"certificates/dismiss" in panel.open(url + "/certificate-window.js").read()
+        assert b"certificateInfo" in panel.open(url + "/certificates.js").read()
         req = urllib.request.Request(url + "/v1/models", headers={"Authorization":"Bearer "+config["localKey"]})
         assert json.load(panel.open(req))["data"][0]["id"] == "naparnik"
         for path in ["/naparnik.svg", "/ingvar-consulting.png"]:
             assert len(panel.open(url + path).read()) > 100
-        print("Installed application, local session, model and both brand assets passed.")
+        print("Installed application, certificate panel, local session, model and brand assets passed.")
     finally:
         if sys.platform == "win32":
             subprocess.run(["taskkill","/PID",str(proc.pid),"/T","/F"], check=False)

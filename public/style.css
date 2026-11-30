@@ -8,6 +8,15 @@
   color: var(--ink);
   background: #fcfdfb;
 }
+#certificate-notice { max-width: 480px; margin: 4px auto; padding: 0 22px 8px; }
+#certificate-notice a { color: var(--green); }
+.certificate-page .form-actions { flex-wrap: wrap; }
+#certificate-hint, #certificate-list details { margin-top: 8px; }
+.certificate-fields { margin: 12px 0; }
+.certificate-fields dt { margin-top: 6px; font-size: 12px; color: var(--muted); }
+.certificate-fields dd, #certificate-list pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+#certificate-list summary { cursor: pointer; overflow-wrap: anywhere; }
+#certificate-list button { margin-top: 12px; }
 * { box-sizing: border-box; }
 body, h1, h2, h3, p { margin: 0; }
 button, input { font: inherit; }

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Подтверждение сертификата · Напарник</title>
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/certificate-window.js"></script>
+  </head>
+  <body>
+    <main class="tools-page certificate-page">
+      <h1>Подтверждение сертификата</h1>
+      <p id="certificate-status" class="panel-feedback" role="status">Загружаем сертификат…</p>
+      <section id="certificate-request" class="settings-section" hidden>
+        <h2>Доверять сертификату для code.1c.ai?</h2>
+        <p id="certificate-hint">Его владелец сможет читать API-ключ и сообщения, отправляемые Напарнику. Сверьте отпечаток с сертификатом вашего антивируса или администратора.</p>
+        <div id="certificate-info"></div>
+        <div class="form-actions">
+          <button id="certificate-cancel" class="secondary" type="button">Отмена</button>
+          <button id="certificate-approve" class="primary" type="button">Доверять для code.1c.ai</button>
+        </div>
+      </section>
+      <p id="certificate-error" class="error" role="alert"></p>
+    </main>
+  </body>
+</html>
