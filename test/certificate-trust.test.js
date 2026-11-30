@@ -117,13 +117,16 @@ test('Исключение TLS требует решения в панели, п
   assert.equal((await restarted.panel('certificates', 'POST', { id: originalRequest.id })).status, 200);
   newRoot();
   remote.setSecureContext(issue('code.1c.ai', 5));
-  await restarted.login();
+  const rotation = await (await restarted.login()).json();
+  assert.equal(rotation.error?.code, 'certificate_trust_required');
   const replacement = (await (await restarted.panel('certificates')).json()).pending;
   assert.notEqual(replacement.fingerprint, originalRequest.fingerprint);
   assert.equal((await restarted.panel('certificates', 'POST', { id: originalRequest.id })).status, 409);
   assert.equal((await restarted.panel('certificates', 'POST', { id: replacement.id })).status, 200);
   assert.deepEqual((await (await restarted.panel('certificates')).json()).trusted.map(c => c.fingerprint),
     [fingerprint, replacement.fingerprint]);
+  assert.equal((await restarted.login()).status, 200);
+  assert.equal((await (await restarted.panel('certificates')).json()).pending, null);
   assert.equal((await restarted.panel('certificates', 'DELETE', { fingerprint })).status, 200);
   assert.equal((await restarted.login()).status, 200);
 });

@@ -8,8 +8,8 @@ const host = 'code.1c.ai';
 const origin = 'https://' + host;
 const untrusted = new Set(['SELF_SIGNED_CERT_IN_CHAIN', 'DEPTH_ZERO_SELF_SIGNED_CERT']);
 const chainError = error => untrusted.has(error?.cause?.code ?? error?.code);
-const unknownIssuer = new Set([...untrusted, 'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
-  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_UNTRUSTED']);
+const anchorErrors = new Set([...untrusted, 'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_UNTRUSTED', 'CERT_SIGNATURE_FAILURE']);
 const stale = () => new Fault(409, 'certificate_changed', 'Запрос доверия изменился. Проверьте текущий сертификат.');
 
 function describe(cert) {
@@ -118,7 +118,7 @@ export class CertificateTrust {
         return await trustedRequest(url, { ...options, signal }, { ...this.endpoint, hostname: this.endpoint.host, ca });
       } catch (failure) {
         // A public chain may be trusted by Node's ordinary client instead.
-        if (!unknownIssuer.has(failure.code)) throw failure;
+        if (!anchorErrors.has(failure.code)) throw failure;
       }
     }
     try {
@@ -129,6 +129,10 @@ export class CertificateTrust {
       const cert = await inspectHandshake({ ...probe, rejectUnauthorized: false }, socket =>
         untrusted.has(socket.authorizationError) ? presentedRoot(socket) : undefined);
       if (!cert) throw error;
+      // Roots can have the same subject after a key rotation. OpenSSL may try the old
+      // key first when the leaf omits its authority key identifier.
+      if (this.trusted.has(cert.fingerprint256))
+        return trustedRequest(url, { ...options, signal }, { ...this.endpoint, hostname: this.endpoint.host, ca: cert.toString() });
       // Prove that this anchor alone authenticates a valid chain and hostname before offering it.
       await inspectHandshake({ ...probe, rejectUnauthorized: true, ca: cert.toString() });
       signal.throwIfAborted();
