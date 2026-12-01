@@ -344,6 +344,88 @@ const recoveryVersion = record => createHash('sha256').update(stableJson(record)
 const recoveryUnavailable = () => new Fault(503, 'recovery_unavailable',
   'Не удалось сверить сообщение с историей Напарника. Повторите запрос позже.');
 const digest = (key, value) => createHmac('sha256', key).update(stableJson(value)).digest('hex');
+
+function argumentObject(call) {
+  try {
+    const args = JSON.parse(call.args);
+    if (isObject(args)) return args;
+  } catch {
+    // Function arguments can be opaque to the relay.
+  }
+}
+
+// Keep only fingerprints for calls that a client could split into single-item calls.
+function splitCallShapes(key, calls) {
+  const shapes = new Map();
+  for (const call of calls) {
+    const args = argumentObject(call);
+    if (!args) continue;
+    const fields = Object.keys(args).filter(field => Array.isArray(args[field]) && args[field].length > 1);
+    if (fields.length !== 1) continue;
+    const [field] = fields;
+    shapes.set(call.id, {
+      field, count: args[field].length, items: digest(key, args[field]),
+      common: digest(key, [call.name, { ...args, [field]: null }])
+    });
+  }
+  return shapes;
+}
+
+function splitItems(key, shape, call) {
+  const args = argumentObject(call);
+  const items = args?.[shape.field];
+  if (Array.isArray(items) && digest(key, [call.name, { ...args, [shape.field]: null }]) === shape.common) return items;
+}
+
+function truncatedCall(key, callback, call) {
+  const shape = callback.shapes.get(call.id);
+  if (!shape) return false;
+  const items = splitItems(key, shape, call);
+  return items !== undefined && items.length < shape.count;
+}
+
+function joinSplitResults(key, callback, calls, results) {
+  if (!calls || calls.length !== results.length || results.length <= callback.ids.size) return;
+  const byId = new Map(results.map(result => [result.id, result]));
+  const groups = new Map();
+  let group;
+  // Assistant order identifies the children following each parent. Tool messages may arrive in any order.
+  for (const call of calls) {
+    const result = byId.get(call.id);
+    if (!result) return;
+    byId.delete(call.id);
+    if (callback.ids.has(call.id)) {
+      group = [];
+      groups.set(call.id, group);
+    } else if (!group || call.id.startsWith(relayToolPrefix)) return;
+    group.push({ call, result });
+  }
+  if (groups.size !== callback.ids.size) return;
+
+  const joined = [];
+  for (const [id, parts] of groups) {
+    if (parts.length === 1) {
+      if (truncatedCall(key, callback, parts[0].call)) return;
+      joined.push(parts[0].result);
+      continue;
+    }
+    const shape = callback.shapes.get(id);
+    if (!shape || parts.length !== shape.count) return;
+    const items = [], outputs = [];
+    for (const { call, result } of parts) {
+      const chunk = splitItems(key, shape, call);
+      if (chunk?.length !== 1) return;
+      items.push(chunk[0]);
+      const { role: _role, id: _id, ...output } = result;
+      outputs.push(output);
+    }
+    if (digest(key, items) !== shape.items) return;
+    joined.push({ role: 'tool', id, status: outputs.every(out => out.status === 'ok') ? 'ok' : 'error',
+      content: stableJson(outputs) });
+  }
+  return joined;
+}
+
 const confirmedReasoning = content => typeof content?.reasoning_content === 'string' ? content.reasoning_content : '';
 const assistantDigest = (key, content) => digest(key, [content?.content || '', content?.tool_calls ?? [], confirmedReasoning(content)]);
 const inputDigest = (key, messages) => digest(key, messages.filter(message =>
@@ -947,12 +1029,19 @@ export class Bridge {
       const results = tail.filter(message => message.role === 'tool');
       const matchesBatch = entries => entries.length === callback.ids.size &&
         new Set(entries.map(({ id }) => id)).size === entries.length && entries.every(({ id }) => callback.ids.has(id));
-      requireInput(matchesBatch(results) && results.every((message, i) => message === tail[i]),
-        'Передайте результаты всех инструментов из одного ответа сразу после вызовов.');
-      // Clients can normalize assistant history when replaying a completed batch.
-      requireInput(lastAssistant < 0 || matchesBatch(messages[lastAssistant].calls ?? []),
-        'Результаты инструментов не соответствуют сообщению ассистента.');
-      input = [...results.map(message => ({ ...message, id: callback.ids.get(message.id) })), ...tail.slice(results.length)];
+      const batchError = 'Передайте результаты всех инструментов из одного ответа сразу после вызовов.';
+      requireInput(results.every((message, i) => message === tail[i]), batchError);
+      const calls = messages[lastAssistant]?.calls;
+      let mapped = results;
+      if (matchesBatch(results)) {
+        // Clients can normalize assistant history when replaying a completed batch.
+        requireInput(lastAssistant < 0 || (matchesBatch(calls ?? []) && !calls.some(call => truncatedCall(key, callback, call))),
+          'Результаты инструментов не соответствуют сообщению ассистента.');
+      } else {
+        mapped = joinSplitResults(key, callback, calls, results);
+        requireInput(mapped, batchError);
+      }
+      input = [...mapped.map(message => ({ ...message, id: callback.ids.get(message.id) })), ...tail.slice(results.length)];
     }
 
     // A full replay can identify a saved branch without a client session ID.
@@ -995,7 +1084,7 @@ export class Bridge {
       }
     }
     if (ids.size) {
-      this.toolCallbacks.set(group, { account, protocol, state, ids, historyFingerprint });
+      this.toolCallbacks.set(group, { account, protocol, state, ids, historyFingerprint, shapes: splitCallShapes(key, reply.calls) });
       if (this.toolCallbacks.size > maxToolCallbacks) this.toolCallbacks.delete(this.toolCallbacks.keys().next().value);
     }
     return reply;

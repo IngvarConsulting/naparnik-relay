@@ -41,6 +41,12 @@
 3. Нажмите **Add model**, добавьте и включите модель с ID `naparnik`.
 4. Нажмите **Test model**. После успешной проверки откройте новый чат и выберите `naparnik`. [Настройка провайдеров ZCode](https://zcode.z.ai/en/docs/configuration#custom-providers-anthropic--openai-compatible)
 
+## Hermes Agent
+
+В настройках модели выберите пользовательский провайдер с протоколом OpenAI Chat Completions. Укажите Base URL `http://127.0.0.1:47831/v1`, локальный API key из панели Relay и модель `naparnik`. Если Relay использует другой порт, возьмите адрес из панели.
+
+Начиная с Relay 1.0.17 пакетные вызовы работают со штатными настройками поиска инструментов Hermes. Чтобы проверить подключение, попросите Hermes прочитать два файла за один ход и сверить их содержимое.
+
 ## OpenCode 1.x
 
 Добавьте провайдера в штатный `opencode.json`. Перед запуском OpenCode задайте `NAPARNIK_RELAY_API_KEY` локальным ключом из панели Relay. Для выбора в уже открытом OpenCode используйте `/models` и выберите `1С:Напарник`. [Пользовательский провайдер OpenCode 1.19.6](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/web/src/content/docs/providers.mdx#custom-provider)

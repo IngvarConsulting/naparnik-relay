@@ -13,7 +13,7 @@ const openaiTool = { type: 'function', function: { name: 'lookup' } };
 const anthropicTool = { name: 'lookup', input_schema: { type: 'object' } };
 const openaiResult = (tool_call_id, content) => ({ role: 'tool', tool_call_id, content });
 
-async function fixture(t, { interruptContinuation = false, toolCount = 2 } = {}) {
+async function fixture(t, { interruptContinuation = false, toolCount = 2, toolArgs = i => ({ index: i }) } = {}) {
   const posted = [];
   const history = [], historyReads = [];
   let chats = 0;
@@ -41,7 +41,7 @@ async function fixture(t, { interruptContinuation = false, toolCount = 2 } = {})
     const content = toolCalls ? {
       tool_calls: Array.from({ length: toolCount }, (_, i) => ({
         id: 'mcp-' + (i + 1),
-        function: { name: body.tools[0].name, arguments: JSON.stringify({ index: i }) }
+        function: { name: body.tools[0].name, arguments: JSON.stringify(toolArgs(i)) }
       }))
     } : { content: 'Завершено' };
     if (typeof body.content === 'string' && body.content.startsWith('ask: mixed')) {
@@ -255,6 +255,55 @@ test('Пять параллельных результатов связываю�
       tool_call_id: 'mcp-' + (5 - i), status: 'ok', content
     })) }
   }]);
+});
+
+test('Разделённый вызов возвращает все части под исходным ID в ту же ветку', async t => {
+  const { post, posted } = await fixture(t, { toolArgs: i => i ? { index: 1 } : { volume: 4, pages: [3, 8] } });
+  const prompt = user('ask: pages');
+  const send = messages => post('chat/completions', { tools: [openaiTool], messages });
+  const reply = (await (await send([prompt])).json()).choices[0].message;
+  const [parent, independent] = reply.tool_calls;
+  const part = (id, page, volume = 4) => ({ ...parent, id, function: {
+    name: parent.function.name, arguments: JSON.stringify({ pages: [page], volume })
+  } });
+  const calls = [part(parent.id, 3), part('client-child', 8), independent];
+  const results = [
+    { ...openaiResult('client-child', 'unavailable'), status: 'error', details: { page: 8 } },
+    openaiResult(independent.id, 'separate'), openaiResult(parent.id, 'first page')
+  ];
+  const replay = (tool_calls, output) => send([prompt, { ...reply, tool_calls }, ...output]);
+  const other = (await (await send([user('ask: unrelated')])).json()).choices[0].message.tool_calls[0];
+  for (const [history, output] of [
+    [calls, results.slice(1)], [calls, [results[0], results[0], results[2]]],
+    [[calls[0], independent], results.slice(1)],
+    [[calls[0], part('client-child', 9), independent], results],
+    [[calls[0], part('client-child', 8, 5), independent], results],
+    [[calls[0], { ...calls[1], function: { ...calls[1].function, name: 'different' } }, independent], results],
+    [[calls[0], part(other.id, 8), independent], [...results.slice(1), openaiResult(other.id, 'foreign')]]
+  ]) {
+    const invalid = await replay(history, output);
+    assert.equal(invalid.status, 400);
+    await invalid.text();
+  }
+  assert.equal(posted.length, 2);
+  const continued = await replay(calls, results);
+  assert.equal(continued.status, 200, await continued.clone().text());
+  const final = (await continued.json()).choices[0].message;
+  const upstream = posted.at(-1);
+  assert.equal(upstream.path, '/conversations/chat-1/messages');
+  assert.equal(upstream.body.parent_uuid, 'answer-1');
+  assert.equal(upstream.body.role, 'tool');
+  const [combined, direct] = upstream.body.content;
+  assert.equal(combined.tool_call_id, 'mcp-1');
+  assert.equal(combined.status, 'error');
+  assert.deepEqual(JSON.parse(combined.content), [
+    { status: 'ok', content: 'first page' },
+    { status: 'error', content: 'unavailable', details: { page: 8 } }
+  ]);
+  assert.deepEqual(direct, { tool_call_id: 'mcp-2', content: 'separate', status: 'ok' });
+  const next = await send([prompt, { ...reply, tool_calls: calls }, ...results, final, user('Дальше')]);
+  assert.equal(next.status, 200);
+  assert.equal(posted.at(-1).body.parent_uuid, 'answer-3');
 });
 
 test('Трасса объединяет смешанный серверный вызов с решением после клиентского результата', async t => {
