@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-async function fixture(t, entry) {
+async function fixture(t, entry, initial) {
   const probe = createServer().listen(0, '127.0.0.1');
   await once(probe, 'listening');
   const { port } = probe.address();
@@ -17,6 +17,8 @@ async function fixture(t, entry) {
 
   const base = 'http://127.0.0.1:' + port;
   const profile = await mkdtemp(join(tmpdir(), 'relay-desktop-test-'));
+  const config = join(profile, 'connection.json');
+  if (initial) await writeFile(config, JSON.stringify(initial));
   const env = { ...process.env, RELAY_PORT: String(port), RELAY_DATA_DIR: profile };
   const start = (file, args = [], stdio = ['pipe', 'pipe', 'ignore']) =>
     spawn(process.execPath, [fileURLToPath(new URL('../' + file, import.meta.url)), ...args], {
@@ -59,7 +61,7 @@ async function fixture(t, entry) {
       clearTimeout(timeout);
     }
   }
-  return { health: () => fetch(base + '/health'), panelStop, cliStop, stopped };
+  return { connection: async () => JSON.parse(await readFile(config, 'utf8')), health: () => fetch(base + '/health'), panelStop, cliStop, stopped };
 }
 
 test('Команда остановки и панель сохраняют работу настольного шлюза', async t => {
@@ -80,4 +82,15 @@ test('Команда остановки завершает браузерный 
   assert.equal((await health.json()).mode, 'standalone');
   assert.equal(await app.cliStop(), 0);
   assert.deepEqual(await app.stopped, [0, null]);
+});
+
+test('При запуске Relay включает отключённые инструменты вложений в сохранённом профиле', async t => {
+  const initial = {
+    admin: 'fixture-admin', localKey: 'fixture-local', upstream: '',
+    serverTools: { ReadResource: false, GrepResources: false, RenameChat: false }
+  };
+  const app = await fixture(t, 'desktop-server.js', initial);
+  assert.deepEqual(await app.connection(), {
+    ...initial, serverTools: { ReadResource: true, GrepResources: true, RenameChat: false }
+  });
 });

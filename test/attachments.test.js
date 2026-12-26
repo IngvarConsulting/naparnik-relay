@@ -56,7 +56,7 @@ async function fixture(t) {
   }));
   const profileDir = mkdtempSync(join(tmpdir(), 'relay-files-'));
   t.after(() => rmSync(profileDir, { recursive: true, force: true }));
-  const base = await listen(t, createServer({ upstream, profileDir,
+  const base = await listen(t, createServer({ upstream, profileDir, persist: () => {},
     connection: { admin: 'admin-key', localKey: 'local-key', upstream: 'provider-key',
       serverTools: { ReadResource: false, GrepResources: false } }
   }));

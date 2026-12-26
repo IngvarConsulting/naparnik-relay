@@ -503,6 +503,20 @@ export function createServer({ connection = load(), upstream, persist = save, mo
       } else send(error, status);
     }
   });
+  server.once('listening', () => {
+    const disabled = toolOptions().tools.filter(tool =>
+      tool.required && connection.serverTools?.[tool.id] === false);
+    if (!disabled.length) return;
+    const serverTools = { ...connection.serverTools };
+    for (const tool of disabled) serverTools[tool.id] = true;
+    connection = { ...connection, serverTools };
+    try {
+      persist(connection);
+    } catch {
+      // The runtime policy still applies if the profile is read-only.
+      console.warn('Не удалось сохранить включённые инструменты для вложений.');
+    }
+  });
   return server;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
