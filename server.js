@@ -35,12 +35,12 @@ const assets = new Map([
   ['/naparnik.svg', ['naparnik.svg', 'image/svg+xml']],
   ['/ingvar-consulting.png', ['ingvar-consulting.png', 'image/png']]
 ]);
-async function body(req, allowEmpty = false) {
+async function body(req, allowEmpty = false, maxMiB = 16) {
   let size = 0;
   const parts = [];
   for await (const part of req) {
     size += part.length;
-    if (size > 16 * 1024 * 1024) throw new Fault(413, 'request_too_large', 'Запрос превышает 16 МБ.');
+    if (size > maxMiB * 1024 * 1024) throw new Fault(413, 'request_too_large', `Запрос превышает ${maxMiB} МБ.`);
     parts.push(part);
   }
   if (allowEmpty && size === 0) return {};
@@ -393,7 +393,8 @@ export function createServer({ connection = load(), upstream, persist = save, mo
         if ((path === '/v1/messages' || path === '/v1/chat/completions') && method === 'POST') {
           if (!key) throw new Fault(503, 'account_required', 'Подключите 1С:Напарник в панели шлюза.');
           const harnessId = anthropic && req.headers['x-deepseek-harness-session-id']?.trim();
-          const input = await body(req);
+          // Ten 25 MiB files in base64 plus the normal JSON envelope.
+          const input = await body(req, false, 350);
           const protocol = anthropic ? 'Anthropic' : 'OpenAI';
           const querySource = !anthropic && req.headers['x-zcode-query-source']?.trim();
           // ZCode's auxiliary completions can share the main turn's session ID.

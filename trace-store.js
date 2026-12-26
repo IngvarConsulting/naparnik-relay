@@ -68,6 +68,9 @@ function cleanBody(value, secrets, maxBytes) {
       spend(8);
       return typeof item === 'bigint' ? String(item) : item;
     }
+    if (['file', 'document', 'image', 'image_url'].includes(item.type)) {
+      return { type: item.type, content: hidden };
+    }
     if (seen.has(item)) {
       truncated = true;
       return clipped;
@@ -83,6 +86,7 @@ function cleanBody(value, secrets, maxBytes) {
       const key = redactTraceText(field, secrets);
       if (!spend(Buffer.byteLength(key) + 6)) break;
       if (Array.isArray(result)) result.push(clean(item[field], depth + 1));
+      else if (field === 'details' && item.uuid && item.filename && item.status) result[key] = hidden;
       else result[key] = sensitive(field) ? hidden : clean(item[field], depth + 1);
     }
     seen.delete(item);

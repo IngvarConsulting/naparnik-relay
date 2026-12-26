@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { currentTrace } from './trace-store.js';
@@ -20,10 +21,55 @@ function textContent(value, separator = '\n') {
   if (typeof value === 'string') return value;
   requireInput(
     Array.isArray(value) && value.every((b) => b?.type === 'text' && typeof b.text === 'string'),
-    'Шлюз принимает текстовые сообщения и клиентские инструменты.'
+    'Здесь допустим только текст. Передавайте вложения в сообщении пользователя.'
   );
   return value.map((b) => b.text).join(separator);
 }
+const fileBytes = Symbol('fileBytes');
+const extensions = new Map([
+  ['image/jpeg', 'jpg'], ['image/png', 'png'], ['image/webp', 'webp'], ['image/gif', 'gif'],
+  ['application/pdf', 'pdf'], ['text/plain', 'txt'], ['text/markdown', 'md'], ['application/json', 'json']
+]);
+
+function inlineFile(block, anthropic) {
+  let data, name, mime;
+  if (anthropic) {
+    const source = block.source;
+    requireInput(source?.type === 'base64' || (block.type === 'document' && source?.type === 'text'),
+      'Передайте содержимое вложения в source.data.');
+    mime = source.media_type ?? (source.type === 'text' ? 'text/plain' : undefined);
+    name = block.title;
+    data = source.data;
+    requireInput(typeof data === 'string', 'Нужно содержимое файла.');
+    if (source.type === 'text') data = Buffer.from(data).toString('base64');
+  } else {
+    name = block.file?.filename;
+    data = block.type === 'file' ? block.file?.file_data : block.image_url?.url;
+    requireInput(typeof data === 'string', 'Передайте file_data или data URL изображения.');
+    const header = /^data:([\w.+-]+\/[\w.+-]+);base64,/i.exec(data);
+    requireInput(header || block.type === 'file', 'Для изображения нужен data URL в base64.');
+    if (header) {
+      mime = header[1];
+      data = data.slice(header[0].length);
+    }
+  }
+  requireInput(mime == null || typeof mime === 'string' && /^[\w.+-]+\/[\w.+-]+$/.test(mime),
+    'Некорректный MIME-тип вложения.');
+  mime = mime?.toLowerCase() || 'application/octet-stream';
+  requireInput(name == null || typeof name === 'string', 'Имя файла должно быть строкой.');
+  name = name?.split(/[\\/]/).at(-1).trim() || 'attachment';
+  requireInput(!/[\x00-\x1f\x7f]/.test(name), 'Некорректное имя файла.');
+  if (!/\.[^.]+$/.test(name) && extensions.has(mime)) name += '.' + extensions.get(mime);
+  data = data.replace(/[\r\n]/g, '');
+  requireInput(/^[A-Za-z0-9+/]+={0,2}$/.test(data) && data.length % 4 !== 1 &&
+    (!data.endsWith('=') || data.length % 4 === 0), 'Некорректные данные base64.');
+  if (Buffer.byteLength(data, 'base64') > 25 * 1024 * 1024)
+    throw new Fault(413, 'file_too_large', 'Размер файла превышает 25 МБ.');
+  const bytes = Buffer.from(data, 'base64');
+  // Only metadata and a digest participate in transcript matching and recovery.
+  return { name, mime, hash: createHash('sha256').update(bytes).digest('hex'), [fileBytes]: bytes };
+}
+
 function assistant(content, calls = []) {
   requireInput(
     Array.isArray(calls) &&
@@ -131,6 +177,7 @@ export function normalize(body, anthropic, harnessSessionId) {
       msg && ['user', 'assistant', 'system', 'developer', 'tool'].includes(msg.role),
       'Неизвестная роль сообщения.'
     );
+    requireInput(msg.attachments == null || (Array.isArray(msg.attachments) && !msg.attachments.length), 'Передайте вложения блоками в content.');
     if (anthropic && Array.isArray(msg.content)) {
       if (msg.role === 'assistant') {
         const blocks = msg.content;
@@ -148,11 +195,20 @@ export function normalize(body, anthropic, harnessSessionId) {
         );
       } else {
         for (const block of msg.content) {
-          if (block?.type === 'tool_result') {
+          if (msg.role === 'user' && ['document', 'image'].includes(block?.type)) {
+            messages.push({ role: 'user', content: '', files: [inlineFile(block, true)] });
+          } else if (block?.type === 'tool_result') {
             messages.push(clientResult(block.tool_use_id, block, events.get(block.tool_use_id)));
           } else messages.push({ role: msg.role, content: textContent([block]) });
         }
       }
+    } else if (msg.role === 'user' && Array.isArray(msg.content)) {
+      const text = [], files = [];
+      for (const block of msg.content) {
+        if (['file', 'image_url'].includes(block?.type)) files.push(inlineFile(block, false));
+        else text.push(block);
+      }
+      messages.push({ role: 'user', content: textContent(text), ...(files.length && { files }) });
     } else if (msg.role === 'assistant')
       messages.push(assistant(textContent(msg.content ?? ''), msg.tool_calls));
     else if (msg.role === 'tool') {
@@ -249,6 +305,11 @@ async function* packets(stream, signal, trace, clientToolNames, drafts) {
       { unreadEvent: true });
 }
 const errorMessages = {
+  file_too_large: 'Размер файла превышает 25 МБ.',
+  unsupported_media_type: 'Напарник не поддерживает этот формат файла.',
+  too_many_attachments: 'Допускается до 10 вложений в сообщении.',
+  attachment_not_ready: 'Напарник ещё обрабатывает вложение.',
+  attachment_processing_failed: 'Напарник не смог обработать вложение.',
   invalid_token: 'Напарник отклонил API-ключ.',
   no_token: 'Напарнику нужен API-ключ.',
   token_not_found: 'API-ключ не найден.',
@@ -260,6 +321,8 @@ const errorMessages = {
   insufficient_context: 'Для названия пока недостаточно контекста.'
 };
 const upstreamErrorStatuses = new Map([
+  ['attachment_not_ready', 409], ['file_too_large', 413], ['unsupported_media_type', 415],
+  ['too_many_attachments', 422], ['attachment_processing_failed', 422],
   ['no_token', 401], ['invalid_token', 401], ['token_not_found', 401],
   ['budget_exceeded', 402], ['no_active_tariff', 402],
   ['access_denied', 403], ['user_conversation_conflict', 403],
@@ -496,6 +559,10 @@ function appendedUserPrefix(key, input, fingerprint) {
   return 0;
 }
 
+function messageDigest(key, message) {
+  return digest(key, message.attachments?.length ? [message.content, message.attachments] : message.content);
+}
+
 function savedBranch(key, messages, attempt) {
   const byId = new Map();
   const children = new Map();
@@ -512,7 +579,7 @@ function savedBranch(key, messages, attempt) {
   let roots;
   if (attempt.role === 'user') {
     roots = attempt.acks.length ? attempt.acks.map(id => byId.get(id)) : siblings.filter(
-      row => row.role === 'user' && typeof row.content === 'string' && digest(key, row.content) === attempt.content
+      row => row.role === 'user' && typeof row.content === 'string' && messageDigest(key, row) === attempt.content
     );
   } else {
     const isResult = row => row.role === 'tool' && toolResults(row.content).some(
@@ -622,9 +689,11 @@ export class Bridge {
     let response;
     try {
       const url = new URL(this.base + path);
+      // The per-host TLS transport also needs a serialized body and boundary.
+      const multipart = body instanceof FormData ? new Request(url, { method, body }) : null;
       call = exchange?.record('upstream', {
         kind: 'request', method, path: exchange.authorization ? url.origin + url.pathname : url.pathname + url.search,
-        body, source: exchange.requestId
+        body: multipart ? { file: body.get('file').name } : body, source: exchange.requestId
       });
       response = await this.upstreamFetch(url, {
         method,
@@ -632,10 +701,10 @@ export class Bridge {
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         headers: {
           Authorization: 'Bearer ' + key,
-          'Content-Type': 'application/json',
+          'Content-Type': multipart?.headers.get('content-type') ?? 'application/json',
           Accept: stream ? 'text/event-stream' : 'application/json'
         },
-        body: JSON.stringify(body)
+        body: multipart ? Buffer.from(await multipart.arrayBuffer()) : JSON.stringify(body)
       });
     } catch (error) {
       exchange?.record('upstream', { kind: 'error', call,
@@ -677,6 +746,24 @@ export class Bridge {
     }
     return response;
   }
+  async upload(key, file, signal) {
+    const form = new FormData();
+    form.set('file', new Blob([file[fileBytes]], { type: file.mime }), file.name);
+    let response = await this.request(key, '/attachments?wait=true', form, signal, false, 'POST', 90_000);
+    let uuid;
+    while (true) {
+      const info = await response.json().catch(() => null);
+      if (!info || typeof info.uuid !== 'string' || !info.uuid || (uuid && uuid !== info.uuid) ||
+          !['uploaded', 'processing', 'ready', 'failed'].includes(info.status))
+        throw new Fault(502, 'invalid_attachment', 'Некорректный ответ о состоянии вложения.');
+      uuid = info.uuid;
+      if (info.status === 'ready') return { uuid };
+      if (info.status === 'failed') throw upstreamFault(422, { error_type: 'attachment_processing_failed' });
+      await delay(1000, undefined, { signal });
+      response = await this.request(key, '/attachments/' + encodeURIComponent(uuid), undefined, signal);
+    }
+  }
+
   async budget(key, signal) {
     const response = await this.request(key, '/budget', undefined, signal);
     const { limits } = await response.json().catch(() => ({})) ?? {};
@@ -1280,7 +1367,7 @@ export class Bridge {
     const excluded = previous?.ignoredToolRows ?? ignoredToolRows;
     const attempt = posts[index] = {
       signature, role: body.role, parent: body.parent_uuid, noGenerate: body.no_generate,
-      content: digest(key, body.content), toolIds: body.role === 'tool' ? body.content.map(item => item.tool_call_id) : [],
+      content: messageDigest(key, body), toolIds: body.role === 'tool' ? body.content.map(item => item.tool_call_id) : [],
       acks: [], finalIds: [], drafts: [], running: [], unreadEvent: false, sent: true, complete: false,
       ...(body.role === 'user' && { clientNames: (body.tools ?? []).map(tool => tool.name) }),
       ...(excluded?.length && { ignoredToolRows: excluded }),
@@ -1379,7 +1466,7 @@ export class Bridge {
   ) {
     // The provider reserves tool names (including ZCode's TodoWrite). Give
     // client tools their own wire names and restore them in public responses.
-    signal = AbortSignal.any([signal, AbortSignal.timeout(600000)]);
+    signal = AbortSignal.any([signal, AbortSignal.timeout(longOperationMs)]);
     const wireNames = new Map();
     const wireTools = tools.map((tool) => {
       const digest = createHash('sha256').update(tool.name).digest('hex').slice(0, 12);
@@ -1403,9 +1490,21 @@ export class Bridge {
         else turns.push({ role: 'tool', content: [item] });
       } else {
         const chunk = msg.role === 'user' ? msg.content : JSON.stringify(msg);
-        if (turns.at(-1)?.role === 'user') turns.at(-1).content += '\n\n' + chunk;
-        else turns.push({ role: 'user', content: chunk });
+        if (turns.at(-1)?.role !== 'user') turns.push({ role: 'user', content: '' });
+        const turn = turns.at(-1);
+        if (chunk) turn.content += (turn.content ? '\n\n' : '') + chunk;
+        if (msg.files) (turn.files ??= []).push(...msg.files);
       }
+    }
+    for (const turn of turns) {
+      if (!turn.files) continue;
+      // Identical bytes share a UUID even under different names. Duplicate references are invalid.
+      const unique = new Map();
+      for (const file of turn.files) if (!unique.has(file.hash)) unique.set(file.hash, file);
+      if (unique.size > 10) throw upstreamFault(422, { error_type: 'too_many_attachments' });
+      turn.attachments = [];
+      for (const file of unique.values()) turn.attachments.push(await this.upload(key, file, signal));
+      delete turn.files;
     }
     if (previous?.serverDecisions?.length && turns[0]?.role === 'tool') {
       turns[0].serverDecisions = previous.serverDecisions.map(({ name, ...decision }) =>
