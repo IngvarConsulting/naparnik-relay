@@ -47,7 +47,8 @@ async function fixture(t) {
     if (body.attachments && files[0][0].endsWith('.bsl')) assert.ok(ready);
     posts.push(body);
     const content = body.attachments ? { tool_calls: [
-      { id: 'read', function: { name: 'ReadResource', arguments: '{"uri":"attachment://file-1"}' } }
+      { id: 'read', function: { name: 'ReadResource', arguments: '{"uri":"attachment://file-1"}' } },
+      { id: 'grep', function: { name: 'GrepResources', arguments: '{"scope":"attachment","pattern":"тест"}' } }
     ] } : { content: 'Готово' };
     const event = { uuid: 'answer-' + posts.length, role: 'assistant', finished: true, content };
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -56,7 +57,8 @@ async function fixture(t) {
   const profileDir = mkdtempSync(join(tmpdir(), 'relay-files-'));
   t.after(() => rmSync(profileDir, { recursive: true, force: true }));
   const base = await listen(t, createServer({ upstream, profileDir,
-    connection: { admin: 'admin-key', localKey: 'local-key', upstream: 'provider-key' }
+    connection: { admin: 'admin-key', localKey: 'local-key', upstream: 'provider-key',
+      serverTools: { ReadResource: false, GrepResources: false } }
   }));
   const post = (messages, anthropic = false) => fetch(base + (anthropic ? '/v1/messages' : '/v1/chat/completions'), {
     method: 'POST', headers: { Authorization: 'Bearer local-key', 'x-session-id': 'files' },
@@ -74,7 +76,9 @@ test('Chat Completions: multipart, готовность, чтение, повт�
   assert.deepEqual(posts[0], { role: 'user', content: ask.text, attachments: [{ uuid: 'file-1' }, { uuid: 'file-2' }],
     parent_uuid: null, no_generate: false });
   assert.equal(posts[1].parent_uuid, 'answer-1');
-  assert.equal(posts[1].content[0].status, 'accepted');
+  // A 1.0.18 profile may still have both permissions disabled.
+  assert.deepEqual(posts[1].content.map(result => [result.tool_call_id, result.status]),
+    [['read', 'accepted'], ['grep', 'accepted']]);
   assert.ok(!posts[1].attachments);
   const next = await post([first, result.choices[0].message, user('Ещё')]);
   assert.equal(next.status, 200);

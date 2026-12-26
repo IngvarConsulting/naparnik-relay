@@ -40,7 +40,8 @@ function render({ tools }) {
       rows.set(tool.id, row);
     }
     const name = tool.label || tool.id;
-    const description = tool.description || '';
+    const description = tool.required ? 'Всегда включено' : tool.description || '';
+    row.input.disabled = Boolean(tool.required);
     if (row.name.textContent !== name) row.name.textContent = name;
     if (row.description.textContent !== description) row.description.textContent = description;
     row.enabled = Boolean(tool.enabled);

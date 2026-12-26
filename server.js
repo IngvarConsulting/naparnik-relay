@@ -252,8 +252,11 @@ export function createServer({ connection = load(), upstream, persist = save, mo
           if (method === 'GET') return send(toolOptions());
           if (method === 'PUT') {
             const input = await body(req);
-            requireInput(typeof input?.enabled === 'boolean' && toolOptions().tools.some(tool => tool.id === input?.id),
+            const tool = toolOptions().tools.find(tool => tool.id === input?.id);
+            requireInput(tool && typeof input?.enabled === 'boolean',
               'Укажите серверный инструмент и состояние переключателя.');
+            requireInput(!tool.required || input.enabled, 'Этот инструмент всегда включён для работы с вложениями.');
+            if (tool.required) return send(toolOptions());
             const next = { ...connection, serverTools: { ...connection.serverTools, [input.id]: input.enabled } };
             persist(next);
             connection = next;

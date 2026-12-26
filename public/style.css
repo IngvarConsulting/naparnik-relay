@@ -249,6 +249,8 @@ progress::-moz-progress-bar { background: var(--green); }
   cursor: pointer;
 }
 .tool-list label:hover { background: #f0f5f1; }
+.tool-list label:has(.tool-toggle:disabled) { cursor: default; background: transparent; }
+.tool-list .tool-toggle:disabled { cursor: default; opacity: 0.65; }
 .tool-list strong, .tool-list small { display: block; overflow-wrap: anywhere; }
 .tool-list small { margin-top: 2px; color: var(--muted); font-size: 12px; }
 .tool-toggle {

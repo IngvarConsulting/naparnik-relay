@@ -5,8 +5,8 @@ const catalog = new Map([
   ['mcp__knowledge-hub__Search_Documentation', { label: 'Поиск по документации' }],
   ['mcp__knowledge-hub__Fetch_Documentation', { label: 'Чтение документации' }],
   ['mcp__syntax-checker__validate', { label: 'Проверка синтаксиса' }],
-  ['ReadResource', { label: 'Чтение ресурсов и вложений' }],
-  ['GrepResources', { label: 'Поиск по ресурсам и вложениям' }],
+  ['ReadResource', { label: 'Чтение ресурсов и вложений', required: true }],
+  ['GrepResources', { label: 'Поиск по ресурсам и вложениям', required: true }],
   [webFetch, { label: 'Чтение веб-страниц' }],
   ['RenameChat', { label: 'Переименование чата' }]
 ]);
@@ -17,6 +17,7 @@ function toolId(name) {
 
 export function serverToolEnabled(settings, name) {
   const id = toolId(name);
+  if (catalog.get(id)?.required) return true;
   return Object.hasOwn(settings ?? {}, id) ? settings[id] === true : id !== webFetch;
 }
 

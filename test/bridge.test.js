@@ -222,6 +222,17 @@ test('Оба клиента, ключи, история, поток и ошиб�
   assert.equal((await request('/panel/trace', undefined, oa)).status, 403);
   const options = await (await request('/panel/tools', undefined, header)).json();
   assert.deepEqual(options.tools.filter(tool => !tool.enabled).map(tool => tool.id), ['mcp__web__fetch']);
+  const savesBefore = accounts.length;
+  for (const id of ['ReadResource', 'GrepResources']) {
+    const tool = options.tools.find(tool => tool.id === id);
+    assert.equal(tool.required, true);
+    assert.equal(tool.enabled, true);
+    const denied = await request('/panel/tools', { id, enabled: false }, header, 'PUT');
+    assert.equal(denied.status, 400);
+    assert.match(await denied.text(), /всегда включён/);
+    assert.equal((await request('/panel/tools', { id, enabled: true }, header, 'PUT')).status, 200);
+  }
+  assert.equal(accounts.length, savesBefore);
   for (const [path, headers, enabled] of [['messages', an, false], ['chat/completions', oa, true]]) {
     if (enabled) {
       const result = await request('/panel/tools', { id: 'mcp__web__fetch', enabled }, header, 'PUT');
